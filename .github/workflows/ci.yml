@@ -9,6 +9,11 @@ jobs:
       OPENBLAS_NUM_THREADS: "1"
     steps:
       - uses: actions/checkout@v6
+      - name: Verify GitHub Linguist exclusions
+        run: |
+          git ls-files 'dashboard/*.html' 'reports/**' |
+            git check-attr --stdin linguist-generated |
+            awk '!/: linguist-generated: true$/ {print; failed=1} END {exit failed || !NR}'
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
