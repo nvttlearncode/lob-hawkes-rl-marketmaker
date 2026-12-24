@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Liquidity lab · Paired replay</title>
+<script>/*PLOTLY*/</script>
+<style>
+*{box-sizing:border-box}body{background:#101b2b;color:#edf5ff;margin:0;font:15px system-ui}
+main{max-width:1250px;margin:auto;padding:4vw}
+header,nav{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}
+h1{font-size:clamp(28px,4vw,44px);margin:6px 0;letter-spacing:-.04em}
+small,label{font:13px monospace;color:#92ddd4}
+select{display:block;margin-top:8px;font:16px system-ui;color:inherit;background:#162a40;border:1px solid #41617c;padding:10px;border-radius:6px}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,410px),1fr));gap:16px;margin-top:30px}
+article{background:#17283b;border-radius:12px;min-width:0;padding:16px}
+h2{font-size:16px;margin:0 0 12px}p{color:#b0c1d4;line-height:1.6}
+</style>
+<main>
+<header><div><small>SYNTHETIC MARKET &nbsp; / &nbsp; SEED 10000</small>
+<h1>Liquidity replay</h1></div>
+<nav><label>Market regime<select id="regime"></select></label>
+<label>Quoting policy<select id="policy"></select></label></nav></header>
+<p id="summary" aria-live="polite"></p>
+<section>
+<article><h2>Reference price · ticks</h2><div id="mid"></div></article>
+<article><h2>Top three levels · lots per side</h2><div id="depth"></div></article>
+<article><h2>Inventory · lots</h2><div id="inventory"></div></article>
+<article><h2>Marked P&amp;L · ticks</h2><div id="pnl"></div></article>
+</section>
+<p>Each interval spans half a second. Depth precedes quoting. Price, inventory and wealth follow execution and repricing. Drag to zoom and double-click to reset.</p>
+</main>
+<script>
+const tapes=/*DATA*/;
+const regime=document.getElementById('regime'), policy=document.getElementById('policy');
+for(const r of Object.keys(tapes)) regime.add(new Option(r,r));
+for(const p of Object.keys(tapes.Normal)) policy.add(new Option(p,p));
+policy.value='Safe';
+function draw(){
+  const rows=tapes[regime.value][policy.value];
+  const last=rows.at(-1);
+  const fills=rows.reduce((sum,row)=>sum+row[5],0);
+  document.getElementById('summary').textContent='Closing P&L '+last[4]+' ticks   ·   '+fills+' fills from '+last[7]+' quotes   ·   Closing inventory '+last[3]+' lots';
+  function chart(id,series){
+    const traces=series.map(([name,index,color])=>({
+      name,type:'scatter',mode:'lines',x:rows.map((_,i)=>i+1),y:rows.map(row=>row[index]),
+      line:{color,width:2,shape:'hv'}
+    }));
+    const axis={gridcolor:'#294057',zerolinecolor:'#56718b'};
+    Plotly.react(id,traces,{height:260,margin:{t:8,r:12,b:42,l:54},
+      paper_bgcolor:'#17283b',plot_bgcolor:'#17283b',font:{color:'#bfd0e4'},
+      xaxis:{...axis,title:{text:'Interval'}},yaxis:axis,hovermode:'x unified',
+      legend:{orientation:'h',y:1.2}}, {responsive:true,displayModeBar:false});
+  }
+  chart('mid',[['Price',0,'#94bcff']]);
+  chart('depth',[['Bid',1,'#5ce1ca'],['Ask',2,'#ffa284']]);
+  chart('inventory',[['Position',3,'#e7bf79']]);
+  chart('pnl',[['P&L',4,'#5ce1ca']]);
+}
+regime.onchange=policy.onchange=draw;
+draw();
+</script>
+</html>
