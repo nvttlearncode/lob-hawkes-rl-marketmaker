@@ -7,7 +7,7 @@ from math import log1p
 import numpy as np
 from scipy.linalg import expm
 
-from .engine import Book
+from .engine import Gateway
 from .hawkes import model, simulate
 
 REGIMES = ("Normal", "High volatility", "Toxic flow", "Flash crash")
@@ -28,14 +28,17 @@ def tape(regime, seed, steps=120):
     events = simulate(mu, K, beta, steps * 0.5, rng)
     blocks = [[] for _ in range(steps)]
     for t, j in events:
-        blocks[int(t * 2)].append((int(j), int(rng.integers(1, 5))))
+        blocks[int(t * 2)].append(
+            (float(t * 1000 % 500), int(j), int(rng.integers(1, 5)))
+        )
     path = []
     for i, orders in enumerate(blocks):
         noise = rng.normal(0, 1.8 if regime == "High volatility" else 0.55)
         if regime == "Flash crash" and 0.45 <= i / steps < 0.52:
-            orders.extend([(3, 5)] * 3)
+            orders.extend([(ms, 3, 5) for ms in (10, 25, 45)])
+            orders.sort()
             noise -= 3
-        flow = sum(v * (1 if j == 2 else -1) for j, v in orders if j in (2, 3))
+        flow = sum(v * (1 if j == 2 else -1) for _, j, v in orders if j in (2, 3))
         move = round(noise + flow * (0.48 if regime == "Toxic flow" else 0.075))
         path.append((orders, move))
     return path
@@ -91,15 +94,23 @@ def baseline(name, q, remaining, imbalance):
     return 1.5 + skew, 1.5 - skew
 
 
-def episode(path, policy, rng=None):
-    book = Book()
+def exchange(path, latency=0):
+    """Yield pre-decision state, receive offsets and return the filled trace.
+
+    Strategy orders expire at the window boundary on the exchange.
+    Background requests are already timestamped in exchange time.
+    """
+    if not 0 <= latency < 500:
+        raise ValueError("latency must be in [0, 500) ms")
+    gateway = Gateway()
+    book = gateway.book
     background = [deque(), deque()]
     mid = 10000
     cash = q = placed = uid = 0
     vpin = VPIN()
     vol = 1.0
     trace = []
-    rollout = []
+
     for i, (orders, move) in enumerate(path):
         for side in (True, False):
             if not book.depth(side, 1):
@@ -112,12 +123,7 @@ def episode(path, policy, rng=None):
         state = np.array(
             [q / CAP, imbalance, vpin.value(), vol / 3, remaining, abs(q) / CAP]
         )
-        if isinstance(policy, str):
-            offsets = baseline(policy, q, remaining, imbalance)
-        else:
-            action, prob, value = policy.choose(state, rng)
-            offsets = ACTIONS[action]
-        start = cash + q * mid
+        offsets = yield state
         makers = {}
         for side, distance in zip((True, False), offsets):
             if (q if side else -q) >= CAP or tuple(offsets) == (0, 0):
@@ -126,10 +132,12 @@ def episode(path, policy, rng=None):
             uid += 1
             makers[uid] = sign
             price = mid - sign * max(1, round(distance))
-            book.submit(uid, side, price, 1, "limit")
+            gateway.send(latency, uid, side, price, 1, "limit")
             placed += 1
         fills = cost = 0
-        for kind, size in orders:
+        for ms, kind, size in orders:
+            # Equal timestamps process the earlier submitted quote first.
+            gateway.advance(i * 500 + ms)
             side = kind % 2 == 0
             queue = background[side]
             if kind >= 4:
@@ -149,6 +157,7 @@ def episode(path, policy, rng=None):
                         q += signed
                         fills += qty
                         cost -= move * signed
+        gateway.advance((i + 1) * 500)
         for maker in makers:
             book.cancel(maker)
         if move:
@@ -157,9 +166,37 @@ def episode(path, policy, rng=None):
                     book.cancel(queue.popleft())
         mid += move
         wealth = cash + q * mid
-        if not isinstance(policy, str):
-            penalty = 0.012 * (1 + state[2] + vol) * q * q
-            rollout.append((state, action, prob, value, wealth - start - penalty))
         vol = 0.85 * vol + 0.15 * abs(move)
         trace.append((mid, bid, ask, q, wealth, fills, cost, placed))
-    return np.array(trace), rollout
+    return np.array(trace)
+
+
+def episode(path, policy, rng=None, latency=0):
+    sim = exchange(path, latency)
+    state = next(sim)
+    rollout = []
+    while True:
+        if isinstance(policy, str):
+            offsets = baseline(policy, round(state[0] * CAP), state[4], state[1])
+        else:
+            action, prob, value = policy.choose(state, rng)
+            rollout.append((state, action, prob, value))
+            offsets = ACTIONS[action]
+        try:
+            state = sim.send(offsets)
+        except StopIteration as end:
+            trace = end.value
+            break
+    if rollout:
+        rewards = shaped_rewards(trace, np.array([row[0] for row in rollout]))
+        rollout = [(*row, reward) for row, reward in zip(rollout, rewards)]
+    return trace, rollout
+
+
+def shaped_rewards(trace, states):
+    wealth = trace[..., 4]
+    increments = np.diff(wealth, axis=-1, prepend=0)
+    return (
+        increments
+        - 0.012 * (1 + states[..., 2] + 3 * states[..., 3]) * trace[..., 3] ** 2
+    )

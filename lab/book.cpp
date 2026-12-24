@@ -9,9 +9,44 @@ namespace py = pybind11;
 struct Order {
   long long id;
   int qty;
+  size_t slot;
 };
 using Queue = std::list<Order>;
-using Levels = std::map<int, Queue>;
+// A dynamic Fenwick index stores remaining lots by FIFO slot. List
+// iterators stay valid when sparse indices are compacted.
+struct Level {
+  Queue fifo;
+  std::vector<long long> tree{0};
+  long long total = 0;
+
+  long long prefix(size_t i) const {
+    long long sum = 0;
+    for (; i; i -= i & -i)
+      sum += tree[i];
+    return sum;
+  }
+  void append(Order &o) {
+    size_t i = tree.size();
+    o.slot = i;
+    tree.push_back(total - prefix(i - (i & -i)) + o.qty);
+    total += o.qty;
+  }
+  void remove(Queue::iterator it, int size) {
+    total -= size;
+    for (size_t i = it->slot; i < tree.size(); i += i & -i)
+      tree[i] -= size;
+    it->qty -= size;
+    if (!it->qty)
+      fifo.erase(it);
+    if (tree.size() > 2 * fifo.size() + 64) {
+      tree.assign(1, 0);
+      total = 0;
+      for (auto &order : fifo)
+        append(order);
+    }
+  }
+};
+using Levels = std::map<int, Level>;
 struct Location {
   bool buy;
   int key;
@@ -31,8 +66,8 @@ public:
     auto [buy, key, pos] = found->second;
     auto &levels = buy ? bids : asks;
     auto level = levels.find(key);
-    level->second.erase(pos);
-    if (level->second.empty())
+    level->second.remove(pos, pos->qty);
+    if (level->second.fifo.empty())
       levels.erase(level);
     active.erase(found);
     return true;
@@ -40,10 +75,7 @@ public:
   long long ahead(long long id) const {
     auto [buy, key, pos] = active.at(id);
     const auto &q = (buy ? bids : asks).at(key);
-    long long volume = 0;
-    for (auto it = q.begin(); it != pos; ++it)
-      volume += it->qty;
-    return volume;
+    return q.prefix(pos->slot - 1);
   }
   std::vector<std::pair<int, long long>> depth(bool buy, int n) const {
     std::vector<std::pair<int, long long>> result;
@@ -51,10 +83,7 @@ public:
       if (n <= 0)
         break;
       --n;
-      long long total = 0;
-      for (auto &order : q)
-        total += order.qty;
-      result.emplace_back(std::abs(key), total);
+      result.emplace_back(std::abs(key), q.total);
     }
     return result;
   }
@@ -68,15 +97,11 @@ public:
       return kind == "market" || key <= (buy ? price : -price);
     };
     if (kind == "fok") {
-      int need = qty;
+      long long need = qty;
       for (auto &[key, q] : other) {
         if (!crosses(key))
           break;
-        for (auto &o : q) {
-          need -= o.qty;
-          if (need <= 0)
-            break;
-        }
+        need -= q.total;
         if (need <= 0)
           break;
       }
@@ -86,23 +111,22 @@ public:
     Trades trades;
     while (qty && !other.empty() && crosses(other.begin()->first)) {
       auto &[key, q] = *other.begin();
-      auto &maker = q.front();
+      auto &maker = q.fifo.front();
       int fill = std::min(qty, maker.qty);
       trades.emplace_back(maker.id, id, std::abs(key), fill);
       qty -= fill;
-      maker.qty -= fill;
-      if (!maker.qty) {
+      if (maker.qty == fill)
         active.erase(maker.id);
-        q.pop_front();
-      }
-      if (q.empty())
+      q.remove(q.fifo.begin(), fill);
+      if (q.fifo.empty())
         other.erase(other.begin());
     }
     if (qty && kind == "limit") {
       int key = buy ? -price : price;
       auto &q = (buy ? bids : asks)[key];
-      q.push_back({id, qty});
-      active.emplace(id, Location{buy, key, std::prev(q.end())});
+      q.fifo.push_back({id, qty, 0});
+      q.append(q.fifo.back());
+      active.emplace(id, Location{buy, key, std::prev(q.fifo.end())});
     }
     return trades;
   }

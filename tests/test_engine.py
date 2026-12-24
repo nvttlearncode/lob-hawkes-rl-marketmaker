@@ -83,3 +83,33 @@ def test_differential_conservation(events):
                 for price in sorted(levels, reverse=buy)
             ]
     assert sum(cash.values()) == sum(inventory.values()) == 0
+
+
+def test_fenwick_compaction_and_partial_parity():
+    book, oracle = Book(), Reference()
+    for i in range(400):
+        for b in (book, oracle):
+            b.submit(i, True, 99, 2 + i % 5, "limit")
+    for i in list(range(291)) + [322, 396, 382]:
+        assert book.cancel(i) == oracle.cancel(i)
+    for i, qty in enumerate([1, 4, 8, 32, 17], 500):
+        assert book.submit(i, False, 0, qty, "market") == oracle.submit(
+            i, False, 0, qty, "market"
+        )
+        ahead = 0
+        for order, volume in oracle.levels[True][99].items():
+            assert book.ahead(order) == ahead
+            ahead += volume
+        assert book.depth(True, 1) == [(99, ahead)]
+
+
+def test_late_cancel_preserves_partial_execution():
+    g = Gateway()
+    g.send(20, 1, True, 99, 2, "limit")
+    g.send(50, 1)
+    g.send(5, 2, False, 0, 1, "market")
+    g.send(20, 3, False, 0, 1, "market")
+    assert g.advance(20) == [[], [], [(1, 3, 99, 1)]]
+    assert g.book.depth(True, 1) == [(99, 1)]
+    assert g.advance(50) == [True]
+    assert not g.book.depth(True, 1)

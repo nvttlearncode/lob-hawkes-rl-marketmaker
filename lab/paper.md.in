@@ -4,11 +4,11 @@
 
 ## Abstract
 
-We compare a constrained neural market maker with three analytical rules and an otherwise identical policy without a tail penalty. The experiment uses six interacting order streams and integer-price execution. Safe PPO earns more on average than Avellaneda–Stoikov in this simulation, yet its advantage becomes uncertain in a crash. The loss budget fails out of sample. A higher mean can coexist with larger losses during sustained directional trading.
+We compare a constrained neural market maker with three analytical rules and an otherwise identical policy without a tail penalty. The experiment uses six interacting order streams and integer-price execution. At zero delay, pooled loss CVaR95 in ticks is **@TAIL@** for Safe-PPO and **@CONTROL@** for PPO (means with 95% intervals). We evaluate frozen stochastic policies under four quote delays to separate sensitivity to arrival order from training noise.
 
 ## 1. Exchange and identification
 
-The question is whether optimizing a terminal tail objective improves realized protection at a fixed position limit. Each strategy sees the same exogenous order requests for a given regime and seed. Its own queue priority changes subsequent executions. We replay separate C++ books to prevent interference between strategies. Each price level holds an arrival-ordered list. An ID index points to live nodes. Marketable orders execute at resting prices and FOK checks eligible volume before mutating any level. A Python arrival heap permits message-specific delays. We set latency to zero in this experiment.
+The question is whether optimizing a terminal tail objective improves realized protection at a fixed position limit. Each strategy sees the same exogenous order requests for a given regime and seed. Its own queue priority changes subsequent executions. We replay separate C++ books to prevent interference between strategies. Each price level holds an arrival-ordered list. An ID index points to live nodes. Marketable orders execute at resting prices and FOK checks eligible volume before mutating any level. A Python arrival heap permits message-specific delays. A Fenwick tree indexes remaining volume by FIFO slot, giving logarithmic prefix queries within a level. Level totals make depth and FOK checks independent of queue length. Sparse trees rebuild after removals without invalidating order iterators.
 
 A warmed five-run median on 300,000 prebuilt Python messages gives **@BENCH@**. Each six-message cycle submits three limits, sweeps two bids with a market order, partially consumes an ask via IOC and cancels the balance. Timing includes Python dispatch and trade conversion. It excludes tape construction and the gateway. This shallow-book rate depends on workload and hardware. [Raw timings](reports/benchmark.json)
 
@@ -46,22 +46,36 @@ All rules quote one lot per enabled side, rounded to at least one tick away from
 * **GLT** uses the finite-inventory Guéant–Lehalle–Tapia solution $v=\exp(M\tau)\mathbf 1$. The diagonal is $-k\gamma\sigma^2 q^2/2$ and adjacent entries are $A(1+\gamma/k)^{-1-k/\gamma}$. Bid and ask offsets are $b+k^{-1}\log(v_q/v_{q\pm1})$ respectively.
 * **OBI** skews a 1.5 tick half spread by $0.28q-(B-D)/(B+D)$ where $B,D$ are volumes at the top three bid and ask levels. Positive skew raises the bid distance and lowers the ask distance.
 
-The NumPy actor and critic share tanh layers of width 32 and 16. Inputs are scaled inventory, depth imbalance, VPIN, smoothed absolute price changes, time remaining and absolute scaled inventory. A VPIN proxy averages absolute signed volume fractions over the last six completed 12-lot buckets using submitted market flow. The categorical actions are distance pairs (1,1), (2,2), (1,3), (3,1), (2,4), (4,2) or abstention.
+The CPU PyTorch actor, reward critic and tail critic each have independent tanh layers of widths 128 and 64. Inputs are scaled inventory, depth imbalance, VPIN, smoothed absolute price changes, time remaining and absolute scaled inventory. A VPIN proxy averages absolute signed volume fractions over the last six completed 12-lot buckets using submitted market flow. The categorical actions are distance pairs (1,1), (2,2), (1,3), (3,1), (2,4), (4,2) or abstention.
 
 We mark wealth $W=C+qS$ and use reward $\Delta W-0.012(1+\mathrm{VPIN}+\hat\sigma)q^2$ with post-fill holdings and lagged risk signals. For loss $L=-W_T$ and empirical quantile $u$,
 
 $$
-R_\alpha=u+\frac{\mathbb E[(L-u)_+]}{1-\alpha},\qquad
-\lambda\leftarrow\max(0,\lambda+0.002(R_{0.95}-35)).
+Z=(L-u)_+/(1-\alpha),\qquad R_\alpha=u+\mathbb E[Z].
 $$
 
-Safe subtracts $\lambda(L-u)_+/0.05$ from every undiscounted return-minus-value advantage before standardization. PPO fixes the multiplier at zero. With probability ratio $r$ the actor maximizes
+The reward critic uses finite-horizon GAE with unit discount, terminal value zero and $\lambda=0.95$. The tail critic predicts the terminal excess loss from each state. We compute
 
 $$
-\mathbb E[\min(r\hat A,\mathrm{clip}(r,0.8,1.2)\hat A)].
+A^r_t=\sum_{j=t}^{T-1}0.95^{j-t}(r_j+V_r(s_{j+1})-V_r(s_j)),\qquad
+A_t=(A^r_t-\eta[Z-V_c(s_t)])/50.
 $$
 
-We use five full-batch Adam steps at 0.004 per update, with a value loss of 0.005 times squared error. Training spans 18 batches of 40 mixed episodes using tape seeds 0–719, initialization 13 and sampling seed 42. The two worst observations dominate each batch tail. Dual ascent provides a training signal without a feasibility guarantee.
+The common fixed divisor preserves relative reward and risk units across minibatches. The critics regress the GAE return and realized excess respectively, in units of 100 and 1,000 ticks, converted back before computing advantages. The PID controller operates on $e_k=(R_{0.95}-35)/100$ with zero initial state and projection $P$ onto $[0,2]$.
+
+$$
+I_k=P(I_{k-1}+0.03e_k),\qquad \eta_k=P(0.08e_k+I_k+0.01(e_k-e_{k-1})).
+$$
+
+Safe-PPO uses this multiplier and PPO fixes it at zero. Both fit both critics. With action probability ratio $r$ the actor maximizes
+
+$$
+\mathbb E[\min(rA,\mathrm{clip}(r,0.8,1.2)A)+0.01 H(\pi)].
+$$
+
+Each run uses 40 updates of 64 zero-delay episodes, four epochs per update, minibatches up to 1,024 transitions, Adam at 0.0004 and separate gradient norm caps of 0.5. The mixed training distribution allocates equal counts to all regimes. Training seeds 17, 43 and 89 each generate 2,560 tapes from seed $10000s$ onward. Within each seed PPO and Safe-PPO share initialization, tapes, action uniforms and minibatch permutations. We retain the final checkpoints. Each batch tail represents 3.2 episodes.
+
+![Thin lines show training seeds and thick lines show means](reports/figures/training.png)
 
 ## 4. Stress design
 
@@ -69,33 +83,58 @@ Each episode covers 120 half-second windows. Missing sides replenish three lots 
 
 The reference move rounds Gaussian noise plus 0.075 times signed requested market volume. Normal noise has standard deviation 0.55 ticks. High volatility raises it to 1.8. Toxic flow adds 0.32 to slow self-excitation of each market channel and raises impact to 0.48. During the crash window from 45% to just before 52% of the horizon, three extra five-lot sells and a negative three-tick shock enter every interval. Prices therefore respond to requested flow even when displayed depth is exhausted.
 
-We sample the learned policies with a common random stream per paired evaluation (seed plus 100000). An exploratory greedy replay produced identical terminal outcomes between the two neural policies. We report stochastic execution to evaluate the trained distributions. This choice followed inspection of the same seeds, so inference is exploratory. Each regime uses seeds 10000–10159.
+We retain within-window Ogata timestamps in milliseconds. A heap orders submitted quotes by arrival time and sequence. Before processing each background event we release all due messages. Quotes win exact time ties. Exchange-side expiry occurs at the window boundary for every delay. Injected sells arrive at 10, 25 and 45 ms. The experiment models one-way order-entry delay in simulated exchange time. Market data and expiry have no added lag.
 
-![Stress and tail outcomes](reports/figures/stress.png)
+Evaluation uses new tape seeds 30000–30199 in each regime and action uniforms seeded one million above each tape ID. Across delays and regimes this gives 28,800 episode records (three analytical rules and six trained checkpoints per tape). Training and evaluation seed ranges are disjoint.
 
-## 5. Results
+## 5. Estimates and uncertainty
 
-P&L, peak-to-trough maximum drawdown (DD) and loss CVaR use ticks. Negative loss CVaR means average profit even within that tail. CVaR uses terminal outcomes across seeds with fractional boundary weight. Other entries average episode statistics. Sharpe and Sortino divide mean wealth change by its population standard deviation or downside RMS and multiply by $\sqrt{120}$. Undefined ratios are omitted. Var is inventory variance. Fill divides executed lots by quoted lots. Cost averages negative signed reference movement per filled lot through window close. It excludes spread capture.
+Tables report means with **[95% percentile intervals]** from 2,000 crossed bootstrap replicates seeded at 756. We independently resample training IDs and evaluation IDs with replacement, retaining their Cartesian product. Each draw keeps the same IDs across strategies, delays and regimes. Baselines only resample tapes. We calculate loss CVaR per checkpoint and then average over checkpoints. Pooled CVaR takes the worst fraction of the combined equal-weight regime mixture within each checkpoint. A per-regime 99% tail uses only two tapes. The small number of training seeds limits inference on optimization variability.
 
-|Regime|Policy|P&L|Sharpe|Sortino|DD|CVaR95|CVaR99|Var|Fill|Cost|
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+P&L, peak-to-trough maximum drawdown (DD) and loss CVaR use ticks. Negative loss CVaR indicates average profit even in the tail. Sharpe and Sortino divide mean wealth change by its population standard deviation or downside RMS and multiply by $\sqrt{120}$. Var is inventory variance. Fill divides executed lots by quoted lots. Cost averages negative signed reference movement per filled lot through window close. It excludes spread capture.
+
+### Zero-delay stress test
+
+![Terminal outcome and tail loss with crossed intervals](reports/figures/stress.png)
+
+|Regime|Policy|P&L|CVaR95|CVaR99|DD|
+|---|---|---:|---:|---:|---:|
 @STRESS@
 
-### Paired contrasts and ablation
+<details>
+<summary>Risk-adjusted performance, inventory and execution</summary>
 
-Differences subtract the named comparator from Safe. The PPO comparison removes the dual penalty while retaining inventory shaping. Percentile intervals resample 160 paired differences 5,000 times. Wins count strictly higher P&L. Two-sided Wilcoxon signed-rank p-values refer to paired shifts under symmetry and are unadjusted for multiple comparisons. Positive tail differences indicate greater loss.
-
-|Regime|Comparator|Mean Δ P&L|95% bootstrap CI|Wins|p|Δ CVaR95|
+|Regime|Policy|Sharpe|Sortino|Var|Fill|Cost|
 |---|---|---:|---:|---:|---:|---:|
+@SECONDARY@
+
+</details>
+
+### Paired policy ablation
+
+Differences subtract each comparator from Safe-PPO. Positive tail differences indicate worse protection. P-values are unadjusted two-sided Wilcoxon signed-rank tests on within-tape P&L differences averaged over training seeds. These tests condition on the fitted policies and assume symmetry. The crossed intervals also capture training variation.
+
+|Regime|Comparator|Δ P&L|Δ CVaR95|P&L p|
+|---|---|---:|---:|---:|
 @PAIRED@
 
-Safe trades less frequently than AS and has higher inventory variance across the four scenarios. In normal flow its higher mean coincides with better terminal tail performance but larger intraday drawdowns. Under toxic flow the larger position swings coincide with worse adverse movement exposure and deeper losses in the tail. In a flash crash the mean difference interval spans zero and Safe wins fewer than half the paths. AS limits drawdown more effectively there.
+Safe-PPO earns more than AS on average in every regime. In the crash the crossed interval for the P&L difference includes zero, even though the conditional signed-rank test detects a shift. AS has a lower estimated loss CVaR95 throughout. The difference is most pronounced under toxic flow, where sustained directional trading leaves the neural policy carrying more variable inventory.
 
-The ablation gives little support for this particular constraint implementation. Safe reduces inventory variance relative to PPO yet worsens measured loss CVaR95 in every regime. Pooled held-out CVaR95 reaches **@TAIL@ ticks** against a training target of 35. The two policies share a single initialization. Intervals reflect evaluation randomness only. The 99% tail represents just 1.6 episodes of probability mass per regime.
+The controlled comparison with PPO gives a negative result. The PID policy sacrifices mean P&L and increases tail loss in every regime. Its pooled loss CVaR95 exceeds the 35-tick budget even at the lower confidence bound. Lower average adverse cost per fill does not ensure lower terminal losses. The dual reaches its cap during training, and the sparse tail samples leave substantial uncertainty about the gradient. We cannot infer convergence or attribute the failure to one optimizer component from this comparison.
+
+### Quote-entry latency
+
+![Rows give four regimes and shading gives pointwise 95% intervals](reports/figures/latency.png)
+
+|Policy|Delay (ms)|Pooled P&L|Cost|Fill|
+|---|---:|---:|---:|---:|
+@LATENCY@
+
+Fill ratios fall with delay for all five policies. In normal, high-volatility and toxic flow, mean P&L falls as quotes arrive later. In the crash scenario the longest delay instead raises mean P&L and lowers adverse cost. At 50 ms, all three forced sells in each shock window precede the strategy quote. Missing those executions shields the maker from part of the subsequent markdown. This timing effect explains why a monotone decay model would misrepresent the pooled curves.
 
 ## 6. Scope
 
-The external price, book refresh rule, bounded market sizes and free cancellation make spread capture unusually easy. Fees, impact from the strategy itself, liquidation costs, exchange outages and empirical calibration to real venues remain outside this experiment. The benchmark rules use fixed risk and arrival scales across regimes. A new independent evaluation set and several training initializations would be necessary to validate model selection.
+The reference price is exogenous to the strategy. Displayed liquidity refreshes after price changes. Bounded market sizes, free cancellation, zero fees and marking open positions at the final reference can overstate realizable profits. Fixed risk parameters may disadvantage analytical baselines. The crash timing is deterministic, and the delay grid straddles the injected burst. Generalization to real venues requires independent validation on timestamped orders.
 
 ## References
 
@@ -104,3 +143,6 @@ The external price, book refresh rule, bounded market sizes and free cancellatio
 * Ogata (1981). On Lewis' simulation method for point processes. [IEEE Transactions on Information Theory](https://doi.org/10.1109/TIT.1981.1056305)
 * Rockafellar & Uryasev (2000). Optimization of conditional value-at-risk. Journal of Risk.
 * Schulman et al. (2017). [Proximal Policy Optimization Algorithms](https://arxiv.org/abs/1707.06347)
+
+* Schulman et al. (2016). [High-Dimensional Continuous Control Using Generalized Advantage Estimation](https://arxiv.org/abs/1506.02438)
+* Stooke et al. (2020). [Responsive Safety in Reinforcement Learning by PID Lagrangian Methods](https://proceedings.mlr.press/v119/stooke20a.html)

@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Liquidity lab · Paired replay</title>
-<script>/*PLOTLY*/</script>
+
 <style>
 *{box-sizing:border-box}body{background:#101b2b;color:#edf5ff;margin:0;font:15px system-ui}
 main{max-width:1250px;margin:auto;padding:4vw}
@@ -16,9 +16,10 @@ article{background:#17283b;border-radius:12px;min-width:0;padding:16px}
 h2{font-size:16px;margin:0 0 12px}p{color:#b0c1d4;line-height:1.6}
 </style>
 <main>
-<header><div><small>SYNTHETIC MARKET &nbsp; / &nbsp; SEED 10000</small>
+<header><div><small>SYNTHETIC MARKET &nbsp; / &nbsp; TAPE 30000 &nbsp; / &nbsp; TRAINING SEED 17</small>
 <h1>Liquidity replay</h1></div>
 <nav><label>Market regime<select id="regime"></select></label>
+<label>Quote delay<select id="delay"></select></label>
 <label>Quoting policy<select id="policy"></select></label></nav></header>
 <p id="summary" aria-live="polite"></p>
 <section>
@@ -28,18 +29,22 @@ h2{font-size:16px;margin:0 0 12px}p{color:#b0c1d4;line-height:1.6}
 <article><h2>Marked P&amp;L · ticks</h2><div id="pnl"></div></article>
 </section>
 <p>Each interval spans half a second. Depth precedes quoting. Price, inventory and wealth follow execution and repricing. Drag to zoom and double-click to reset.</p>
+<article><h2>Latency across all regimes · mean of paired runs</h2>
+<div id="latency">/*LATENCY*/</div></article>
 </main>
 <script>
 const tapes=/*DATA*/;
 const regime=document.getElementById('regime'), policy=document.getElementById('policy');
 for(const r of Object.keys(tapes)) regime.add(new Option(r,r));
-for(const p of Object.keys(tapes.Normal)) policy.add(new Option(p,p));
-policy.value='Safe';
+const delay=document.getElementById('delay');
+for(const ms of Object.keys(tapes.Normal)) delay.add(new Option(ms+' ms',ms));
+for(const p of Object.keys(tapes.Normal[0])) policy.add(new Option(p,p));
+policy.value='Safe-PPO';
 function draw(){
-  const rows=tapes[regime.value][policy.value];
+  const rows=tapes[regime.value][delay.value][policy.value];
   const last=rows.at(-1);
   const fills=rows.reduce((sum,row)=>sum+row[5],0);
-  document.getElementById('summary').textContent='Closing P&L '+last[4]+' ticks   ·   '+fills+' fills from '+last[7]+' quotes   ·   Closing inventory '+last[3]+' lots';
+  document.getElementById('summary').textContent='Closing P&L '+last[4]+' ticks   ·   '+fills+' fills from '+last[6]+' quotes   ·   Closing inventory '+last[3]+' lots';
   function chart(id,series){
     const traces=series.map(([name,index,color])=>({
       name,type:'scatter',mode:'lines',x:rows.map((_,i)=>i+1),y:rows.map(row=>row[index]),
@@ -56,7 +61,7 @@ function draw(){
   chart('inventory',[['Position',3,'#e7bf79']]);
   chart('pnl',[['P&L',4,'#5ce1ca']]);
 }
-regime.onchange=policy.onchange=draw;
+delay.onchange=regime.onchange=policy.onchange=draw;
 draw();
 </script>
 </html>

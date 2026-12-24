@@ -1,9 +1,10 @@
 import numpy as np
 import pytest
+import torch
 
 from lab.hawkes import fit, rescale, simulate
 from lab.market import CAP, REGIMES, VPIN, episode, tape
-from lab.ppo import Policy
+from lab.ppo import PID, Policy, collect, gae, update
 from lab.study import cvar
 
 
@@ -26,16 +27,46 @@ def test_integral():
 
 
 def test_training():
-    rng = np.random.default_rng(0)
+    torch.set_num_threads(1)
     policy = Policy()
-    before = policy.params[4].copy()
-    batch = [
-        episode(tape(regime, i, 25), policy, rng) for i, regime in enumerate(REGIMES)
+    opt = torch.optim.Adam(policy.parameters())
+    params = [
+        next(net.parameters())
+        for net in (policy.actor, policy.reward_value, policy.tail_value)
     ]
-    logs = policy.update(batch, budget=-1000)
+    before = [p.detach().clone() for p in params]
+    paths = [tape(r, i, 25) for i, r in enumerate(REGIMES)]
+    batch = collect(policy, paths, np.random.default_rng(42).random((4, 25)))
+    batch[0][0, -1, 4] = -1000
+    logs = update(policy, opt, batch, True)
     assert logs["dual"] > 0 and np.isfinite(logs["tail"])
-    assert not np.array_equal(before, policy.params[4])
-    assert all(np.isfinite(p).all() for p in policy.params)
+    assert all(
+        torch.isfinite(p).all() and not torch.equal(p, b)
+        for p, b in zip(params, before)
+    )
+
+
+def test_pid():
+    pid = PID()
+    assert pid.step(135) == pytest.approx(0.12)
+    assert pid.step(135) == pytest.approx(0.14)
+    assert pid.step(-500) == 0
+    assert pid.step(1e6) == 2 and pid.integral == 2
+    assert pid.step(-1e6) == 0 and pid.integral == 0
+
+
+def test_gae_terminal():
+    rewards = torch.tensor([[1.0, 2.0], [0.0, 0.0]])
+    values = torch.tensor([[2.0, 1.0], [0.0, 0.0]])
+    torch.testing.assert_close(
+        gae(rewards, values), torch.tensor([[0.95, 1.0], [0.0, 0.0]])
+    )
+
+
+@pytest.mark.parametrize("ms,fills", [(0, 1), (5, 1), (20, 0), (50, 0)])
+def test_latency_interleaves_quotes_and_flow(ms, fills):
+    trace, _ = episode([([(5.0, 2, 4)], 0)], "AS", latency=ms)
+    assert trace[0, 5] == fills
 
 
 @pytest.mark.parametrize("name", ["AS", "GLT", "OBI", Policy()])
